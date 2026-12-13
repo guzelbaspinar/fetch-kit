@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Security hardening for 2.0.0. Each item names its finding ID; the matching regression tests in `src/security/` carry the same ID. Migration table: README "Upgrading from 1.x to 2.0".
+## [2.0.0] - 2026-12-14
+
+Security hardening release. Each item names its finding ID; the matching regression tests in `src/security/` carry the same ID. Migration table: README "Upgrading from 1.x to 2.0".
 
 ### Security (breaking)
 
