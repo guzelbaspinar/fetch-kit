@@ -161,13 +161,14 @@ describe('request() - successful requests', () => {
     assert.equal(capturedHeaders['content-type'], 'text/plain');
   });
 
-  it('ignores baseUrl when the request url is already absolute', async () => {
+  it('ignores baseUrl when the request url is already absolute (with allowAbsoluteUrls)', async () => {
     let capturedUrl = '';
     const fetchImpl = mock.fn(async (url: RequestInfo | URL) => {
       capturedUrl = String(url);
       return jsonResponse({});
     });
-    configure({ baseUrl: 'https://api.example.com', fetchImpl });
+    // Since 2.0.0 a cross-origin absolute URL needs an explicit opt-in (see SEC-01).
+    configure({ baseUrl: 'https://api.example.com', fetchImpl, allowAbsoluteUrls: true });
 
     await request({ url: 'https://other-service.com/data' });
 

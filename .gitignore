@@ -3,3 +3,6 @@ dist
 .DS_Store
 *.log
 MAINTAINER.md
+SECURITY_REVIEW.md
+bugs.md
+local-notes/

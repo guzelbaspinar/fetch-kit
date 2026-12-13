@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-14
+
+Security hardening release. Each item names its finding ID; the matching regression tests in `src/security/` carry the same ID. Migration table: README "Upgrading from 1.x to 2.0".
+
+### Security (breaking)
+
+- Default headers from `configure()` are sent only to the `baseUrl` origin and to the new `trustedOrigins`. An absolute `url` to another origin is rejected unless the new `allowAbsoluteUrls` is `true`. In 1.x it received the global `Authorization` header (SEC-01).
+- Relative paths that resolve outside the `baseUrl` path (`../`, `%2e%2e/`) are rejected. Only `http:`/`https:` URLs without embedded credentials are accepted (SEC-04, SEC-13, SEC-09).
+- `POST` and `PATCH` are no longer retried by default. The new `retry.retryMethods` defaults to `GET, HEAD, OPTIONS, PUT, DELETE` (SEC-02).
+- Redirects are no longer followed by default. The new `redirect` option (global and per request) defaults to `'manual'` (SEC-05).
+- `computeDelay` results are capped at `maxDelayMs`, and invalid results fall back to the default delay. Invalid `timeoutMs`, `baseDelayMs`, `maxDelayMs` and `factor` values throw `RangeError` (SEC-06).
+- Response bodies are limited by the new `maxResponseBytes` (default 10 MiB). HTTP error bodies kept in `cause` are limited to 4 KiB (SEC-07).
+- Each attempt times out after 30 s by default; `timeoutMs: 0` disables the timeout (SEC-08).
+- `error.message`, `error.url` and logger messages mask query values and drop userinfo (SEC-09).
+- `FetchKitError.cause` and `.response` are non-enumerable. Invalid JSON no longer quotes the body in the error (SEC-10).
+- The global engine key is versioned (`engine@2`): an older copy loaded first in the process can no longer serve this version's requests (SEC-03).
+
+### Changed (breaking)
+
+- **Node.js >= 24 required** (`engines.node`, was `>=18`). Node 18 and 20 are end-of-life; CI now tests Node 24 and 26, the supported LTS lines, and the publish workflow runs on Node 24.24.0. The build target is `node24`.
+
+### Added
+
+- `createClient(options)`: isolated clients that do not share configuration with `configure()` or with other modules (SEC-03).
+
+### Fixed
+
+- `headers: { X: undefined }` removes a header instead of sending the string `"undefined"` (SEC-11).
+- Invalid URLs and headers are rejected before the first attempt instead of being retried as network errors. `ReadableStream` bodies are sent with `duplex: 'half'` and never retried (SEC-12).
+- Aborting during a retry wait after a network error rejects with `FetchKitError` instead of a raw `DOMException` (SEC-15).
+- `instanceof` on a `FetchKitError` subclass no longer matches every `FetchKitError` (SEC-14).
+
 ## [1.0.0] - 2026-10-10
 
 First stable release. No API changes since 0.1.11; the public API (`request`, `configure`, `resetConfiguration`, `buildUrl`, `buildQueryString`, `computeExponentialDelay`, `FetchKitError` and exported types) is now covered by semantic versioning.
