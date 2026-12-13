@@ -26,6 +26,8 @@ const { data } = await request({ url: 'https://api.example.com/users' });
 - [Quick start](#quick-start)
 - [`configure()` — global defaults](#configure--global-defaults)
 - [`request()` — all config options](#request--all-config-options)
+- [Security](#security)
+- [Isolated clients (`createClient`)](#isolated-clients-createclient)
 - [HTTP methods](#http-methods)
 - [Query parameters](#query-parameters)
 - [Request body](#request-body)
@@ -39,6 +41,7 @@ const { data } = await request({ url: 'https://api.example.com/users' });
 - [Using in tests (`resetConfiguration`)](#using-in-tests-resetconfiguration)
 - [Example: fetching a `.ini` / text endpoint](#example-fetching-a-ini--text-endpoint)
 - [More examples](#more-examples)
+- [Upgrading from 1.x to 2.0](#upgrading-from-1x-to-20)
 - [API reference](#api-reference)
 
 ---
@@ -118,14 +121,22 @@ Every field passed to `configure()` is optional and only updates what you specif
 
 | Option | Type | Description |
 |---|---|---|
-| `baseUrl` | `string` | Prepended to all request paths. Trailing `/` is stripped. If `request()`'s `url` is already an absolute `http(s)://` URL, `baseUrl` is **ignored** for that request (the absolute URL is used as-is) — this lets you call other hosts/services even while `baseUrl` is configured. |
-| `headers` | `Record<string,string>` | Default headers on every request. Override per request with `request({ headers })`. |
+| `baseUrl` | `string` | Prepended to all request paths. Trailing `/` is stripped. Relative paths must stay under the `baseUrl` path (`../` and `%2e%2e/` that escape it are rejected). An absolute `http(s)://` URL to **another origin** is rejected unless `allowAbsoluteUrls` is `true`. |
+| `headers` | `Record<string, string \| undefined>` | Default headers. Sent **only** to the `baseUrl` origin and to `trustedOrigins` (to every origin if neither is set). Override per request with `request({ headers })`; set a key to `undefined` to remove it. |
+| `allowAbsoluteUrls` | `boolean` | Allow absolute URLs to an origin other than `baseUrl`'s. Default `false`. Default headers are still not sent there unless the origin is in `trustedOrigins`. |
+| `trustedOrigins` | `string[]` | Extra origins (e.g. `'https://partner.example'`) that receive the default headers. |
+| `redirect` | `'manual' \| 'follow' \| 'error'` | Redirect mode passed to `fetch`. Default `'manual'`: a 3xx is returned as a `FetchKitError` with its `status` and `response` (read `Location` yourself). |
+| `maxResponseBytes` | `number` | Maximum response body size. Default 10 MiB; larger bodies are rejected with `FetchKitError`. `Infinity` disables the limit. |
 | `logger` | `Logger` | Your logger (see [Logger injection](#logger-injection)). If omitted, nothing is logged. |
-| `timeoutMs` | `number` | Default per-request timeout. Override per request. |
+| `timeoutMs` | `number` | Per-attempt timeout, including reading the body. Default `30000`; `0` disables it. Override per request. |
 | `retry` | `RetryOptions` | Default retry settings (see [Retry](#retry)). |
 | `fetchImpl` | `typeof fetch` | Defaults to global `fetch`; useful for mocks in tests. |
 
-> `configure()` is optional. If you never call it, `request()` uses factory defaults (retry: 3 attempts + exponential backoff, no timeout, no logger) and you only need a full `url`.
+Invalid numbers (`NaN`, negative, `Infinity`, or above 2147483647 ms) for `timeoutMs`, `retry.baseDelayMs`, `retry.maxDelayMs` and `retry.factor` throw a `RangeError` instead of being silently coerced.
+
+> `configure()` is optional. If you never call it, `request()` uses factory defaults (retry: 3 retries for idempotent methods + exponential backoff, 30 s timeout, 10 MiB response limit, no logger) and you only need a full `url`.
+
+> `configure()` changes a configuration shared by **every module in the process**, including your dependencies. Libraries should use [`createClient()`](#isolated-clients-createclient) instead.
 
 ---
 
@@ -138,12 +149,13 @@ interface RequestConfig<TBody = unknown> {
   url: string;                          // REQUIRED. Path if baseUrl is set, otherwise full URL.
   method?: HttpMethod;                  // 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS'. Default: 'GET'
   params?: QueryParams;                 // serialized as query string (see Query parameters)
-  headers?: Record<string, string>;     // merged with configure() headers; per-request keys win (header names are matched case-insensitively)
+  headers?: Record<string, string | undefined>; // merged with configure() headers; per-request keys win (case-insensitive); undefined drops a default header
   body?: TBody;                         // JSON.stringify'd + Content-Type: application/json when appropriate
   rawBody?: BodyInit;                   // raw body; no transformation (see Request body)
-  timeoutMs?: number;                   // per-request timeout; overrides configure()
+  timeoutMs?: number;                   // per-attempt timeout; overrides configure()
   retry?: RetryOptions;                 // per-request retry; merged with configure()
   signal?: AbortSignal;                 // your AbortSignal (see Request cancellation)
+  redirect?: RequestRedirect;           // overrides configure({ redirect }) for this request
 }
 ```
 
@@ -153,7 +165,7 @@ Example with every field:
 await request({
   url: '/orders',
   method: 'POST',
-  headers: { 'X-Trace-Id': crypto.randomUUID() },
+  headers: { 'Idempotency-Key': crypto.randomUUID() }, // the server deduplicates retried POSTs
   params: { source: 'web' },
   body: { productId: 42, quantity: 2 },
   timeoutMs: 5000,
@@ -161,11 +173,49 @@ await request({
     retries: 4,
     baseDelayMs: 500,
     retryOnStatusCodes: [429, 503],
+    retryMethods: ['POST'],                            // POST is not retried unless you opt in
     onRetry: (info) => console.log(`retry #${info.attempt}`)
   },
+  redirect: 'manual',
   signal: myAbortController.signal
 });
 ```
+
+---
+
+## Security
+
+fetch-kit is often used by a backend to call internal services with credentials set once in `configure()`. The defaults are chosen so that this does not leak those credentials or repeat side effects:
+
+- **Default headers stay on the `baseUrl` origin.** Headers from `configure({ headers })` (e.g. `Authorization`) are sent only to the `baseUrl` origin and to `trustedOrigins`. An absolute URL to another origin is rejected unless `allowAbsoluteUrls: true`, and even then it does not receive the default headers. In 1.x an absolute `url` sent the global `Authorization` header to whatever host it named.
+- **Do not build `url` from user input.** Encode path segments with `encodeURIComponent`. Relative paths that resolve outside the `baseUrl` path (`../admin`, `%2e%2e/admin`) are rejected. Only `http:` and `https:` URLs are accepted, and URLs with embedded credentials (`https://user:pass@host`) are rejected.
+- **SSRF.** fetch-kit does not resolve DNS or filter IP addresses. Keeping `baseUrl` set with `allowAbsoluteUrls: false` limits requests to one origin; if you must call user-supplied URLs, validate them against your own allowlist and restrict egress at the network level (egress proxy, Kubernetes NetworkPolicy). Internal targets such as `169.254.169.254`, `localhost` or `*.svc.cluster.local` are not blocked by the library, and it does not protect against DNS rebinding.
+- **Retries never repeat POST/PATCH by default.** Only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` are retried. A timeout or a 502/504 can mean the server already processed the request, so retrying a payment or an order can apply it twice. Add `retryMethods: ['POST']` only when the server deduplicates requests (e.g. an `Idempotency-Key` header). `ReadableStream` bodies are never retried.
+- **Redirects are not followed by default** (`redirect: 'manual'`). With `redirect: 'follow'`, Node's `fetch` strips `Authorization` and `Cookie` on a cross-origin redirect but **forwards custom headers such as `X-API-Key`**, and 307/308 redirects re-send the request body to the new location.
+- **Bounded waits and sizes.** Each attempt times out after 30 s by default (`timeoutMs`), including reading the body. Response bodies are limited to 10 MiB (`maxResponseBytes`). Retry delays, including values returned by `computeDelay` from a server's `Retry-After`, are capped at `maxDelayMs` (30 s by default). Total time can still reach `(retries + 1) × timeoutMs` plus the delays.
+- **Errors and logs mask URL secrets.** `error.message`, `error.url` and the logger messages show query values as `***` and drop userinfo. Request headers are never logged. `error.cause` (for HTTP errors, at most the first 4 KiB of the response body) and `error.response` are non-enumerable, so they are not included by `JSON.stringify` or by error trackers that copy enumerable fields; they are still readable. Scrub them before sending them anywhere. `RetryDecisionContext.url`, passed to your own callbacks, is the full URL.
+- **Shared global configuration.** `configure()` affects every module in the process. Libraries should use `createClient()`. Copies of fetch-kit with a different major version no longer share configuration.
+
+---
+
+## Isolated clients (`createClient`)
+
+`createClient()` returns a client with its own configuration. It does not read or change the global `configure()` state, so a library can use fetch-kit without seeing your headers and without changing your `baseUrl`:
+
+```ts
+import { createClient } from '@guzelbaspinar/fetch-kit';
+
+const billing = createClient({
+  baseUrl: 'https://billing.svc.cluster.local/v1',
+  headers: { Authorization: `Bearer ${process.env.BILLING_TOKEN}` },
+  timeoutMs: 5000
+});
+
+await billing.request({ url: '/invoices', params: { status: 'open' } });
+billing.configure({ retry: { retries: 1 } }); // affects this client only
+```
+
+It accepts the same options as `configure()` and exposes `configure`, `request` and `resetConfiguration`.
 
 ---
 
@@ -252,7 +302,7 @@ The library inspects `Content-Type` and parses accordingly — you do not call `
 const { data: user } = await request<{ id: number; name: string }>({ url: '/users/1' });
 console.log(user.name); // typed access
 
-// Plain text / .ini file
+// Plain text / .ini file on another origin (needs allowAbsoluteUrls when baseUrl is set)
 const { data: iniText } = await request<string>({ url: 'https://example.com/config.ini' });
 console.log(iniText); // raw string
 ```
@@ -267,7 +317,9 @@ Default behavior: **exponential backoff + full jitter**, retrying on these statu
 408, 429, 500, 502, 503, 504
 ```
 
-and on network errors (connection loss, DNS failure, etc., detected via `TypeError`s and known Node/undici error codes like `ECONNRESET`/`ENOTFOUND`) — except `AbortError` (user-initiated cancellation) and other unrecognized errors, which are treated as programming errors and are not retried by default (override with `shouldRetry` if you need broader retry coverage).
+and on network errors (connection loss, DNS failure, timeouts, etc., detected via `TypeError`s and known Node/undici error codes like `ECONNRESET`/`ENOTFOUND`) — except `AbortError` (user-initiated cancellation) and other unrecognized errors, which are treated as programming errors and are not retried by default (override with `shouldRetry` if you need broader retry coverage). Invalid URLs and headers are rejected before the first attempt and are never retried.
+
+Only **idempotent methods** are retried automatically: `GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`. `POST` and `PATCH` are sent once unless you list them in `retryMethods` or return `true` from `shouldRetry` — see [Security](#security).
 
 ### Default options
 
@@ -279,6 +331,7 @@ and on network errors (connection loss, DNS failure, etc., detected via `TypeErr
 | `factor` | `2` | Multiplier for exponential backoff. |
 | `jitter` | `true` | When `true`, delay is random between `0` and the computed cap (full jitter) — reduces thundering herd on retries. |
 | `retryOnStatusCodes` | `[408, 429, 500, 502, 503, 504]` | Status codes that trigger a retry. |
+| `retryMethods` | `['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']` | Methods retried automatically. Add `'POST'`/`'PATCH'` only when the server deduplicates them (idempotency keys). |
 
 Set globals with `configure()`, override per request via `retry`:
 
@@ -312,20 +365,26 @@ await request({
 
 ### Custom delay: `computeDelay`
 
-For example, honoring the `Retry-After` header:
+For example, honoring the `Retry-After` header (seconds or an HTTP date):
 
 ```ts
 await request({
   url: '/rate-limited',
   retry: {
     retries: 5,
+    maxDelayMs: 60_000, // the server cannot make the client wait longer than this
     computeDelay: (ctx, defaultDelayMs) => {
-      const retryAfter = ctx.response?.headers.get('retry-after');
-      return retryAfter ? Number(retryAfter) * 1000 : defaultDelayMs;
+      const header = ctx.response?.headers.get('retry-after');
+      if (!header) return defaultDelayMs;
+      const seconds = Number(header);
+      const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+      return Number.isFinite(ms) && ms >= 0 ? ms : defaultDelayMs;
     }
   }
 });
 ```
+
+The value returned by `computeDelay` is capped at `maxDelayMs`; `NaN`, negative and non-number results fall back to `defaultDelayMs`. A server-supplied `Retry-After` can therefore neither stall the client for days nor turn into an immediate retry loop.
 
 ### Observe each retry: `onRetry`
 
@@ -350,7 +409,7 @@ The last failure throws `FetchKitError` (see [Error handling](#error-handling-fe
 
 ## Timeout
 
-Set a per-request timeout or a global default via `configure()`. When time runs out, the request is aborted via `AbortController` and `FetchKitError` is thrown:
+Every attempt times out after **30 seconds** by default. Set a per-request timeout or a global default via `configure()`; `0` disables it. When time runs out, the request is aborted via `AbortController` and `FetchKitError` is thrown:
 
 ```ts
 configure({ timeoutMs: 5000 }); // default for all requests
@@ -358,7 +417,9 @@ configure({ timeoutMs: 5000 }); // default for all requests
 await request({ url: '/slow-endpoint', timeoutMs: 15_000 }); // override for this request
 ```
 
-> Timeout works with retry: a timed-out request is treated as a network error and may be retried if retry rules allow it.
+> The timeout applies to **each attempt** and also covers reading the response body. It does not include the waits between retries.
+
+> Timeout works with retry: a timed-out request is treated as a network error and may be retried if retry rules allow it (idempotent methods only, unless you opt in with `retryMethods`).
 
 ---
 
@@ -403,10 +464,10 @@ try {
   if (err instanceof FetchKitError) {
     console.error(err.message);   // "HTTP 404 for GET https://.../users/999"
     console.error(err.status);    // 404 for HTTP errors; undefined for network errors
-    console.error(err.url);       // full request URL
+    console.error(err.url);       // request URL with query values masked ("?api_key=***")
     console.error(err.method);    // "GET"
     console.error(err.response);  // original Response (if any)
-    console.error(err.cause);     // underlying error / response body text
+    console.error(err.cause);     // underlying error / first 4 KiB of the response body
   }
 }
 ```
@@ -414,11 +475,13 @@ try {
 | Field | Description |
 |---|---|
 | `message` | Human-readable error message |
-| `url` | Full request URL |
+| `url` | Request URL with userinfo removed and query values masked as `***` (also in `message` and logger output). |
 | `method` | HTTP method |
 | `status` | HTTP status when a response was received; `undefined` on network errors |
-| `response` | Raw `Response` object (if any) |
-| `cause` | Original `Error` for network/timeout failures; response body as a `string` for HTTP status errors. Errors thrown by your own `shouldRetry`/`onRetry` callbacks are not wrapped and propagate as-is. |
+| `response` | Raw `Response` object (if any). Non-enumerable. |
+| `cause` | Original `Error` for network/timeout failures; for HTTP status errors, the first 4 KiB of the response body as a `string`. Non-enumerable, so `JSON.stringify(err)` and error trackers that copy enumerable fields do not include it. For invalid JSON it is a generic `SyntaxError` that does not quote the body. Errors thrown by your own `shouldRetry`/`computeDelay`/`onRetry` callbacks are not wrapped and propagate as-is. |
+
+Besides HTTP and network failures, `FetchKitError` is also thrown **before any request is sent** when the URL is rejected (other origin without `allowAbsoluteUrls`, a path escaping `baseUrl`, unsupported scheme, embedded credentials, unparsable URL) or a header is invalid; `status` is `undefined` in these cases. It is also thrown when a body exceeds `maxResponseBytes`, when a redirect is returned with `redirect: 'manual'` (`status` 3xx), and when the request is aborted during a retry wait.
 
 ---
 
@@ -531,6 +594,28 @@ console.log(data); // raw .ini content as string
 
 ---
 
+## Upgrading from 1.x to 2.0
+
+2.0 changes defaults that leaked credentials or repeated side effects in 1.x (see [Security](#security)). What may need a change in your code:
+
+| 1.x behavior | 2.0 behavior | To keep the 1.x behavior |
+|---|---|---|
+| Absolute `url` to another origin ignored `baseUrl` and received the default headers | Rejected with `FetchKitError`; when allowed, default headers are not sent there | `allowAbsoluteUrls: true`, plus `trustedOrigins: ['https://…']` for origins that should get the default headers |
+| `../` / `%2e%2e/` could leave the `baseUrl` path | Rejected | — (pass a different `baseUrl` or an absolute same-origin URL) |
+| `POST`/`PATCH` retried on 5xx, timeouts and network errors | Sent once | `retry: { retryMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE', 'POST', 'PATCH'] }` |
+| Redirects followed | Not followed; 3xx becomes a `FetchKitError` | `redirect: 'follow'` |
+| No timeout | 30 s per attempt | `timeoutMs: 0` |
+| Unlimited response size | 10 MiB | `maxResponseBytes: Infinity` |
+| `computeDelay` result not capped | Capped at `maxDelayMs` | raise `maxDelayMs` |
+| Invalid `timeoutMs` / delay numbers silently coerced | `RangeError` | pass valid numbers |
+| `err.url` / `err.message` / logs contained the full URL | Query values masked, userinfo removed | use `RetryDecisionContext.url` in your callbacks if you need the full URL |
+| `err.cause` held the full error body; `cause` and `response` were enumerable | First 4 KiB; non-enumerable | read `err.response` for the full body |
+| `headers: { X: undefined }` sent `X: undefined` | Removes `X` | — |
+| `ReadableStream` `rawBody` failed (missing `duplex`) | Sent with `duplex: 'half'`, never retried | — |
+| Every copy of the package in a process shared one configuration | Only copies with the same major version share it | use one version, or `createClient()` |
+
+---
+
 ## API reference
 
 ### `configure(options: FetchKitOptions): void`
@@ -544,6 +629,10 @@ Issues a single request. See [`request()` — all config options](#request--all-
 ### `resetConfiguration(): void`
 
 Resets global configuration to factory defaults. See [Using in tests](#using-in-tests-resetconfiguration).
+
+### `createClient(options?: FetchKitOptions): FetchKitClient`
+
+Creates a client with its own configuration (`configure`, `request`, `resetConfiguration`). See [Isolated clients](#isolated-clients-createclient).
 
 ### `FetchKitResponse<T>`
 
@@ -568,6 +657,7 @@ interface RetryOptions {
   factor?: number;
   jitter?: boolean;
   retryOnStatusCodes?: number[];
+  retryMethods?: HttpMethod[];
   shouldRetry?: (ctx: RetryDecisionContext) => boolean;
   computeDelay?: (ctx: RetryDecisionContext, defaultDelayMs: number) => number;
   onRetry?: (info: RetryInfo) => void;
@@ -577,7 +667,7 @@ interface RetryDecisionContext {
   attempt: number;       // 1-based attempt index for the current request
   maxRetries: number;    // same as retries (not including the first attempt)
   method: HttpMethod;
-  url: string;
+  url: string;           // full URL (not masked): it is only passed to your own callbacks
   response?: Response;   // set when an HTTP response was received
   error?: unknown;       // set on network/timeout failures (not FetchKitError)
 }
@@ -591,9 +681,10 @@ interface RetryInfo extends RetryDecisionContext {
 
 | Situation | What decides a retry |
 |---|---|
-| HTTP error (`!response.ok`) | If `shouldRetry` is set → its return value only. Otherwise → `response.status` is in `retryOnStatusCodes`. |
-| Network / timeout error | If `shouldRetry` is set → its return value only. Otherwise → any error except `AbortError` (see `isNetworkError`). |
-| Delay before next attempt | `computeDelay(ctx, defaultDelayMs)` if set; else exponential backoff from `baseDelayMs`, `factor`, `maxDelayMs`, and `jitter`. |
+| HTTP error (`!response.ok`) | If `shouldRetry` is set and returns a boolean → that value only. Otherwise → the method is in `retryMethods` **and** `response.status` is in `retryOnStatusCodes`. |
+| Network / timeout error | If `shouldRetry` is set and returns a boolean → that value only. Otherwise → the method is in `retryMethods` **and** the error is a network/timeout error (not `AbortError`). |
+| `ReadableStream` body | Never retried (the stream can only be sent once). |
+| Delay before next attempt | `computeDelay(ctx, defaultDelayMs)` if set (capped at `maxDelayMs`; invalid values fall back to `defaultDelayMs`); else exponential backoff from `baseDelayMs`, `factor`, `maxDelayMs`, and `jitter`. |
 | After delay is chosen | `onRetry(info)` runs, then the library sleeps `delayMs`. |
 
 Defaults and narrative: [Retry](#retry). Runnable numbered snippets for examples **20–38** live in [`examples/usage.ts`](https://github.com/guzelbaspinar/fetch-kit/blob/main/examples/usage.ts). Below: one example per field, then common multi-field combinations.
@@ -622,6 +713,14 @@ await request({
   retry: { retryOnStatusCodes: [429, 503] }
 });
 
+// retryMethods — methods retried automatically (default GET, HEAD, OPTIONS, PUT, DELETE)
+await request({
+  url: '/payments',
+  method: 'POST',
+  headers: { 'Idempotency-Key': paymentId },
+  retry: { retryMethods: ['POST'] }
+});
+
 // shouldRetry — replaces default status / network rules when provided
 await request({
   url: '/x',
@@ -634,7 +733,7 @@ await request({
   }
 });
 
-// computeDelay — return ms to wait; not auto-capped by maxDelayMs
+// computeDelay — return ms to wait; capped at maxDelayMs, invalid values fall back to defaultDelayMs
 await request({
   url: '/x',
   retry: {
@@ -775,13 +874,15 @@ await request({
 
 ```ts
 class FetchKitError extends Error {
-  readonly url: string;
+  readonly url: string;          // userinfo removed, query values masked
   readonly method: HttpMethod;
   readonly status?: number;
-  readonly response?: Response;
-  readonly cause?: unknown;
+  readonly response?: Response;  // non-enumerable
+  readonly cause?: unknown;      // non-enumerable
 }
 ```
+
+`instanceof FetchKitError` works across the ESM and CJS builds. `instanceof` on your own subclass matches only instances of that subclass.
 
 ---
 
