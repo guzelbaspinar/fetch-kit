@@ -22,6 +22,10 @@ Security hardening for 2.0.0. Each item names its finding ID; the matching regre
 - `FetchKitError.cause` and `.response` are non-enumerable. Invalid JSON no longer quotes the body in the error (SEC-10).
 - The global engine key is versioned (`engine@2`): an older copy loaded first in the process can no longer serve this version's requests (SEC-03).
 
+### Changed (breaking)
+
+- **Node.js >= 24 required** (`engines.node`, was `>=18`). Node 18 and 20 are end-of-life; CI now tests Node 24 and 26, the supported LTS lines, and the publish workflow runs on Node 24.24.0. The build target is `node24`.
+
 ### Added
 
 - `createClient(options)`: isolated clients that do not share configuration with `configure()` or with other modules (SEC-03).

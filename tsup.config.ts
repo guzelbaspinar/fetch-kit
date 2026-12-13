@@ -6,7 +6,7 @@ export default defineConfig({
   dts: true,
   clean: true,
   sourcemap: true,
-  target: 'node18',
+  target: 'node24',
   splitting: false,
   outExtension({ format }) {
     return { js: format === 'cjs' ? '.cjs' : '.js' };

@@ -11,7 +11,7 @@ const { data } = await request({ url: 'https://api.example.com/users' });
 ```
 
 - Zero required dependencies — only native `fetch` and `AbortController`
-- Targets Node.js 18+, ships both CJS (`require`) and ESM (`import`) builds
+- Requires Node.js 24+, ships both CJS (`require`) and ESM (`import`) builds
 - Full TypeScript support (including `.d.ts`) with generic response/body types
 - Automatically parses JSON **and** plain text / other content types correctly
 - Fully customizable retry strategy (sensible defaults included)
